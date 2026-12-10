@@ -1,133 +1,72 @@
-from machine import Pin,PWM
-from mfrc522 import MFRC522
-import time
-from utime import sleep
 from machine import Pin, I2C
-from ssd1306 import SSD1306_I2C
+from mfrc522 import MFRC522
 import utime
 import urandom
 import _thread
+import sys
+import select
 
-# Set up scanner and SPI and the pins we're using for it
-past_uid = None
+KEY_B = [255, 255, 255, 255, 255, 255]
+
+# ---------------- Hardware setup ----------------
 reader = MFRC522(spi_id=0, sck=2, mosi=3, miso=4, cs=1, rst=0)
 reader.init()
 
-# Set up the pin for buzzer
 buzz = Pin(21, Pin.OUT)
+switch = Pin(20, Pin.IN, Pin.PULL_UP)
 
-# Set up I2C and the pins we're using for it
-i2c=I2C(1,sda=Pin(26), scl=Pin(27), freq=400000)
-display = SSD1306_I2C(128, 64, i2c)
-sda_pin = Pin(26, Pin.IN, Pin.PULL_UP)
-scl_pin = Pin(27, Pin.IN, Pin.PULL_UP)
+# I2C display (don't re-configure pins 26/27 as plain inputs afterwards,
+# that breaks the I2C bus)
 
-# ---------------- Buzzer Functions ----------------
-buzzer_lock = _thread.allocate_lock()
 
+# ---------------- State ----------------
+last_raw_state = switch.value()
+last_change_ms = utime.ticks_ms()
+DEBOUNCE_MS = 50
+duplicate_count=0
+CYCLE_MS = 100
+DUPLICATE_RESET_PASSES = 3
+past_uid = None
+screen_dirty = True
+mode = "read"
+
+# Poll object for non-blocking stdin (kept for optional PC input later)
+poll = select.poll()
+poll.register(sys.stdin, select.POLLIN)
+
+now = utime.ticks_ms()
+next_cycle_ms = utime.ticks_add(now, CYCLE_MS)
+
+
+# ---------------- Buzzer ----------------
 def _async_beep(duration_ms, times):
     for i in range(times):
-        with buzzer_lock:
-            buzz.value(1)
+        buzz.value(1)
         utime.sleep_ms(duration_ms)
-        with buzzer_lock:
-            buzz.value(0)
-        
-        # Pause between beeps if repeating more than once
+        buzz.value(0)
         if i < times - 1:
             utime.sleep_ms(50)
+
 
 def beep(duration_ms=50, times=1):
     try:
         _thread.start_new_thread(_async_beep, (duration_ms, times))
     except Exception:
-        # Fallback if thread creation fails
-        for i in range(times):
-            buzz.value(1)
-            utime.sleep_ms(duration_ms)
-            buzz.value(0)
-            if i < times - 1:
-                utime.sleep_ms(50)
-                
-# ----------------read card --------
-def read_card():
-    global past_uid
-    (stat, _) = reader.request(reader.REQIDL)
-    if stat != reader.OK:
-      utime.sleep_ms(100)
-      return
-
-    (stat, uid) = reader.SelectTagSN()
-    if stat != reader.OK:
-      return
-
-    uid_val = int.from_bytes(bytes(uid), "little", False)
-
-    # Only process if this is a new card
-    if uid_val != past_uid:
-      past_uid = uid_val  # store this UID as the "past" one
-
-      # Beep once
-      beep()
-
-      # Read UUID from sector 1 block 0
-      (stat, data) = reader.readSectorBlock(uid, sector=1, block=0, keyB=[255, 255, 255, 255, 255, 255])
-      if stat == reader.OK:
-        uuid_bytes = bytes(data)
-        print(format_uuid(uuid_bytes))
-      else:
-        print("UUID read failed")
-        beep(1000)
-
-    sleep(0.2)
-        
-# ----------------write card------------------
-def write_card():
-    global past_uid
-    reader.init()
-    (stat, _) = reader.request(reader.REQIDL)
-    if stat != reader.OK:
-        utime.sleep_ms(100)
-        return
-
-    (stat, uid) = reader.SelectTagSN()
-    if stat != reader.OK:
-        return
-
-    uid_val = bytes(uid)
-
-    # Only act if this is a new card
-    if uid_val != past_uid:
-        past_uid = uid_val
-
-        beep()  # beep on new card
-
-        # Generate UUID v4
-        uuid_bytes = uuid4_bytes()
-        print(format_uuid(uuid_bytes))
-
-        # Write UUID to sector 1, block 0
-        if reader.writeSectorBlock(uid, sector=1, block=0, data=list(uuid_bytes), keyB=[255, 255, 255, 255, 255, 255]) == reader.OK:
-            (stat, data) = reader.readSectorBlock(uid, 1, 0, keyB=[255, 255, 255, 255, 255, 255])
-        else:
-            print("Write failed")
-            beep(500,3)
-            
-
-    utime.sleep_ms(200)
+        # Thread already running / couldn't start: do it inline
+        _async_beep(duration_ms, times)
 
 
-# ---------------- UUID related functions ----------------
-def uuid4_bytes(): #generates a random Version 4 UUID in raw byte form
+# ---------------- UUID helpers ----------------
+def uuid4_bytes():
     b = bytearray(16)
     for i in range(16):
         b[i] = urandom.getrandbits(8)
-
     b[6] = (b[6] & 0x0F) | 0x40  # version 4
     b[8] = (b[8] & 0x3F) | 0x80  # variant
     return b
 
-def format_uuid(b): #allows for uuid to be printed to make it less hard for me to read
+
+def format_uuid(b):
     return (
         f"{b[0]:02x}{b[1]:02x}{b[2]:02x}{b[3]:02x}-"
         f"{b[4]:02x}{b[5]:02x}-"
@@ -137,17 +76,109 @@ def format_uuid(b): #allows for uuid to be printed to make it less hard for me t
     )
 
 
+def update_switch_mode():
+    global last_raw_state, last_change_ms
+    raw = switch.value()
+    now = utime.ticks_ms()
+    if raw != last_raw_state:
+        last_raw_state = raw
+        last_change_ms = now
+    elif utime.ticks_diff(now, last_change_ms) >= DEBOUNCE_MS:
+        desired_mode = "write" if raw == 0 else "read"
+        set_mode(desired_mode)
 
 
+def check_pc_input():
+    """Non-blocking read of one line from USB serial, or None."""
+    if poll.poll(0):
+        return sys.stdin.readline().strip()
+    return None
 
 
-# Main Loop
-print("Ready — scan cards")
+def handle_command(cmd):
+    set_mode(cmd.lower())
+
+
+def find_uid():
+    (stat, _) = reader.request(reader.REQALL)
+    if stat != reader.OK:
+        if stat == reader.ERR:
+            reader.init()
+        return None
+    (stat, uid) = reader.SelectTagSN()
+    if stat != reader.OK:
+        return None
+    return bytes(uid)
+
+def update_screen(now):
+    global screen_dirty
+    if not screen_dirty:
+        return
+    # draw_screen(now)
+    screen_dirty = False
+
+
+def read_card(now):
+    global past_uid, duplicate_count, screen_dirty
+    uid = find_uid()
+    print(uid)
+    if uid is None:
+        return
+
+    if uid == past_uid:
+        print("Card already scanned")
+        duplicate_count += 1
+        if duplicate_count >= DUPLICATE_RESET_PASSES:
+            past_uid = None
+            duplicate_count = 0
+        return
+        
+
+    beep()
+    (stat, data) = reader.readSectorBlock(list(uid), sector=1, block=0, keyB=KEY_B)
+    if stat == reader.OK:
+        past_uid = uid
+        print(format_uuid(bytes(data)))
+        screen_dirty = True
+    else:
+        print("UUID read failed")
+        beep(1000)
+        screen_dirty = True
+
+
+def write_card(now):
+    global past_uid, screen_dirty
+    uid = find_uid()
+    if uid is None:
+        return
+
+    if uid == past_uid:
+        print("Card already scanned")
+        return
+
+    beep()
+    uuid_bytes = uuid4_bytes()
+    if reader.writeSectorBlock(list(uid), sector=1, block=0,
+                               data=list(uuid_bytes), keyB=KEY_B) == reader.OK:
+        past_uid = uid
+        print(format_uuid(uuid_bytes))
+        beep()
+        screen_dirty = True
+    else:
+        print("Write failed")
+        beep(500, 3)
+        screen_dirty = True
 
 
 while True:
-    read_card()
-    
-    
-    
+    now = utime.ticks_ms()
 
+    if utime.ticks_diff(now, next_cycle_ms) < 0:
+        continue
+
+    update_screen(now)
+
+    if mode == "read":
+        read_card(now)
+    elif mode == "write":
+        write_card(now)
